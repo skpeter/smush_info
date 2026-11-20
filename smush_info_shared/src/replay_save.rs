@@ -8,6 +8,63 @@
 /// hitches leave the deadline where it is.
 pub const PAUSE_GAP_MS: u128 = 1000;
 
+/// Vault `save:/save_data/replay` holds this many `replay*.bin` files at most.
+pub const VAULT_REPLAY_CAP: usize = 50;
+/// Room for the next save: prune to this before the game writes a new file.
+pub const VAULT_REPLAY_PRE_ARM_CAP: usize = VAULT_REPLAY_CAP - 1;
+pub const VAULT_REPLAY_DIR: &str = "save:/save_data/replay";
+
+/// Basename of a captured Vault path (`replay2026111513233.bin`).
+pub fn vault_replay_basename(path: &str) -> Option<&str> {
+    let path = path.trim();
+    let base = path.rsplit(['/', '\\']).next()?.trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    if base.bytes().any(|b| matches!(b, 0 | b'/' | b'\\')) {
+        return None;
+    }
+    Some(base)
+}
+
+/// Parent of a captured Vault file. `save:/save_data/replay/foo.bin` → dir.
+pub fn vault_replay_dir(path: &str) -> Option<&str> {
+    let path = path.trim();
+    let slash = path.rfind('/')?;
+    let dir = &path[..slash];
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
+pub fn is_vault_replay_name(name: &str) -> bool {
+    let name = vault_replay_basename(name).unwrap_or(name);
+    name.starts_with("replay") && name.ends_with(".bin")
+}
+
+/// Oldest `replay*.bin` names to delete so `names` fits in `max`, never the keep file.
+pub fn vault_names_to_delete(names: &[&str], keep: Option<&str>, max: usize) -> Vec<String> {
+    let keep = keep.and_then(vault_replay_basename);
+    let mut names: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| is_vault_replay_name(n))
+        .map(|n| vault_replay_basename(n).unwrap_or(n))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut out = Vec::new();
+    while names.len() > max {
+        let Some(i) = names.iter().position(|n| Some(*n) != keep) else {
+            break;
+        };
+        out.push(names.remove(i).to_string());
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SaveWait {
     KeepWaiting,
@@ -172,5 +229,64 @@ mod tests {
         assert!(abandon_save_for_menu(true, false));
         assert!(!abandon_save_for_menu(true, true));
         assert!(!abandon_save_for_menu(false, false));
+    }
+
+    fn replay_name(n: u32) -> String {
+        format!("replay{n:013}.bin")
+    }
+
+    #[test]
+    fn vault_replay_name_is_replay_star_bin() {
+        assert!(is_vault_replay_name("replay2026111513233.bin"));
+        assert!(is_vault_replay_name("save:/save_data/replay/replay2026111513233.bin"));
+        assert!(!is_vault_replay_name("foo.bin"));
+        assert!(!is_vault_replay_name("replay.txt"));
+        assert!(!is_vault_replay_name("smush_info.log"));
+    }
+
+    #[test]
+    fn vault_dir_is_parent_of_captured_file() {
+        assert_eq!(
+            vault_replay_dir("save:/save_data/replay/replay2026111513233.bin"),
+            Some("save:/save_data/replay")
+        );
+        assert_eq!(vault_replay_dir("replay.bin"), None);
+    }
+
+    #[test]
+    fn prunes_oldest_until_cap() {
+        let names = [
+            "replay2026111513233.bin",
+            "replay2026111513235.bin",
+            "replay2026111513234.bin",
+            "other.log",
+        ];
+        let del = vault_names_to_delete(&names, None, 2);
+        assert_eq!(del, vec!["replay2026111513233.bin".to_string()]);
+    }
+
+    #[test]
+    fn pre_arm_leaves_room_for_one_new_file() {
+        let stored: Vec<String> = (0..VAULT_REPLAY_CAP as u32).map(replay_name).collect();
+        let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
+        let del = vault_names_to_delete(&refs, None, VAULT_REPLAY_PRE_ARM_CAP);
+        assert_eq!(del, vec![replay_name(0)]);
+    }
+
+    #[test]
+    fn post_export_keeps_the_new_file_and_drops_oldest() {
+        let stored: Vec<String> = (0..=VAULT_REPLAY_CAP as u32).map(replay_name).collect();
+        let keep = stored.last().unwrap().clone();
+        let refs: Vec<&str> = stored.iter().map(String::as_str).collect();
+        let del = vault_names_to_delete(&refs, Some(&keep), VAULT_REPLAY_CAP);
+        assert_eq!(del, vec![replay_name(0)]);
+        assert!(!del.iter().any(|n| n == &keep));
+    }
+
+    #[test]
+    fn never_deletes_the_keep_name() {
+        let names = ["replay2026111513233.bin"];
+        let del = vault_names_to_delete(&names, Some(names[0]), 0);
+        assert!(del.is_empty());
     }
 }

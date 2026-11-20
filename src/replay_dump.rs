@@ -1,6 +1,8 @@
 use crate::results_log;
 use smush_info_shared::{
-    abandon_save_for_menu, pause_deadline, save_wait_result, should_arm_save, SaveWait,
+    abandon_save_for_menu, is_vault_replay_name, pause_deadline, save_wait_result, should_arm_save,
+    vault_names_to_delete, vault_replay_basename, vault_replay_dir, SaveWait, VAULT_REPLAY_CAP,
+    VAULT_REPLAY_DIR, VAULT_REPLAY_PRE_ARM_CAP,
 };
 use skyline::hooks::A64HookFunction;
 use skyline::libc::{c_char, c_void};
@@ -306,7 +308,7 @@ fn emit_bin(stem: &str, cap: &Capture) -> bool {
     let magic = magic_score(&cap.buf);
     let ok = !cap.truncated && magic >= 2 && results_log::write_replay(stem, &cap.path, &cap.buf);
     if ok {
-        delete_vault_after_export(&cap.path);
+        prune_vault_after_export(&cap.path);
     }
     ok
 }
@@ -317,36 +319,124 @@ fn vault_path_ok(path: &str) -> bool {
         && path.contains("save_data/replay")
 }
 
-static DELETE_FILE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
-
-fn delete_file_fn() -> Option<unsafe extern "C" fn(*const u8) -> u32> {
-    let mut p = DELETE_FILE.load(Ordering::Relaxed);
-    if p.is_null() {
-        let mut addr: usize = 0;
-        unsafe {
-            skyline::nn::ro::LookupSymbol(&mut addr, b"_ZN2nn2fs10DeleteFileEPKc\0".as_ptr());
-        }
-        if addr == 0 {
-            return None;
-        }
-        p = addr as *mut ();
-        DELETE_FILE.store(p, Ordering::Relaxed);
+fn c_path(path: &str) -> Option<Vec<u8>> {
+    if path.is_empty() || path.bytes().any(|b| b == 0) {
+        return None;
     }
-    Some(unsafe { std::mem::transmute(p) })
+    let mut bytes = path.as_bytes().to_vec();
+    bytes.push(0);
+    Some(bytes)
 }
 
-fn delete_vault_after_export(path: &str) {
-    if !crate::overrides::replay_save() || !vault_path_ok(path) {
-        return;
+fn join_vault(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
     }
-    let Some(delete_file) = delete_file_fn() else {
+}
+
+fn dirent_name(raw: &[u8]) -> Option<String> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let bytes = &raw[..end];
+    if bytes.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn list_vault_replays(dir: &str) -> Option<Vec<String>> {
+    let dir_z = c_path(dir)?;
+    let mut handle = nnsdk::fs::DirectoryHandle { handle: 0 };
+    let rc = unsafe {
+        nnsdk::fs::OpenDirectory(
+            &mut handle,
+            dir_z.as_ptr(),
+            nnsdk::fs::OpenDirectoryMode_OpenDirectoryMode_File as i32,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut names = Vec::new();
+    let listed = loop {
+        let mut entries: [nnsdk::fs::DirectoryEntry; 16] = unsafe { std::mem::zeroed() };
+        let mut count: i64 = 0;
+        let rc = unsafe {
+            nnsdk::fs::ReadDirectory(
+                &mut count,
+                entries.as_mut_ptr(),
+                handle,
+                entries.len() as i64,
+            )
+        };
+        if rc != 0 {
+            break false;
+        }
+        if count <= 0 {
+            break true;
+        }
+        for entry in entries.iter().take(count as usize) {
+            let Some(name) = dirent_name(&entry.name) else {
+                continue;
+            };
+            if is_vault_replay_name(&name) {
+                names.push(name);
+            }
+        }
+        if (count as usize) < entries.len() {
+            break true;
+        }
+    };
+    unsafe { nnsdk::fs::CloseDirectory(handle) };
+    listed.then_some(names)
+}
+
+fn delete_vault_file(path: &str) {
+    let Some(path_z) = c_path(path) else {
         return;
     };
-    let mut bytes = path.as_bytes().to_vec();
-    if bytes.last().copied() != Some(0) {
-        bytes.push(0);
+    unsafe {
+        nnsdk::fs::DeleteFile(path_z.as_ptr());
     }
-    unsafe { delete_file(bytes.as_ptr()) };
+}
+
+fn prune_vault_replays(dir: &str, keep: Option<&str>, max: usize) {
+    if !crate::overrides::replay_save() || !vault_path_ok(dir) {
+        return;
+    }
+    let Some(names) = list_vault_replays(dir) else {
+        return;
+    };
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let to_delete = vault_names_to_delete(&refs, keep, max);
+    for name in &to_delete {
+        delete_vault_file(&join_vault(dir, name));
+    }
+    if !to_delete.is_empty() {
+        println!(
+            "[smush_info] vault: pruned {} old replay{}",
+            to_delete.len(),
+            if to_delete.len() == 1 { "" } else { "s" }
+        );
+    }
+}
+
+fn prune_vault_before_save() {
+    prune_vault_replays(VAULT_REPLAY_DIR, None, VAULT_REPLAY_PRE_ARM_CAP);
+}
+
+fn prune_vault_after_export(path: &str) {
+    if !vault_path_ok(path) {
+        return;
+    }
+    let Some(dir) = vault_replay_dir(path) else {
+        return;
+    };
+    prune_vault_replays(dir, vault_replay_basename(path), VAULT_REPLAY_CAP);
 }
 
 fn pick_best(files: &[Capture]) -> Option<usize> {
@@ -713,6 +803,11 @@ unsafe fn live_is_results() -> bool {
     if crate::vault_playback() {
         return false;
     }
+    // Eden: after quiesce, do not ask FighterManager (Aegis unload soft-fault).
+    // The after-frame tick already latched results into GAME_INFO.
+    if crate::emulator_quiesced_freeze() {
+        return crate::GAME_INFO.is_results_screen.load(Ordering::SeqCst);
+    }
     let mgr = fighter_manager();
     if mgr.is_null() {
         return false;
@@ -721,6 +816,11 @@ unsafe fn live_is_results() -> bool {
 }
 
 unsafe fn results_entries_gone() -> bool {
+    if crate::emulator_quiesced_freeze() {
+        // Frozen feed still says results until Entry. Do not probe Manager;
+        // dump wait ends via dump_ok / timeout instead.
+        return false;
+    }
     let mgr = fighter_manager();
     mgr.is_null() || FighterManager::entry_count(mgr) == 0
 }
@@ -817,6 +917,7 @@ fn on_npad_poll() {
         // Direct task pump: arm as soon as results is latched.
         let outcome = if should_arm_save(results, save_on, armed_before) {
             st.save_armed = true;
+            prune_vault_before_save();
             println!("[smush_info] hid: replay task armed");
             st.set_phase(HidPhase::DumpWait, now);
             "dump_wait"

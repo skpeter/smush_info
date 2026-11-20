@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const REPLAY_DIR: &str = "sd:/ultimate/smush_info/replays";
-const MAX_MATCHES: usize = 100;
 
 lazy_static::lazy_static! {
     static ref DIR_LOCK: Mutex<()> = Mutex::new(());
@@ -63,15 +62,6 @@ fn ensure_dir(path: &str) -> bool {
     true
 }
 
-fn stem_of(name: &str) -> Option<&str> {
-    let stem = name.split('.').next()?;
-    if stem.len() == 14 && stem.bytes().all(|b| b.is_ascii_digit()) {
-        Some(stem)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn native_filename(path: &str) -> Option<String> {
     let normalized = path.replace('\\', "/");
     let base = normalized.rsplit('/').next()?.trim();
@@ -92,52 +82,6 @@ fn log_path(stem: &str) -> PathBuf {
     match_dir(stem).join(format!("{}.log", stem))
 }
 
-fn remove_match(stem: &str) {
-    let dir = match_dir(stem);
-    if dir.is_dir() {
-        if let Err(e) = fs::remove_dir_all(&dir) {
-            println!("[smush_info] failed to prune {:?}: {}", dir, e);
-        }
-    }
-}
-
-fn collect_stems(dir: &str, stems: &mut Vec<String>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(it) => it,
-        Err(_) => return,
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if entry.metadata().is_err() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(s) = stem_of(&name) {
-            if !stems.iter().any(|x| x == s) {
-                stems.push(s.to_string());
-            }
-        }
-    }
-}
-
-#[inline(never)]
-fn prune_oldest(keep_stem: &str) {
-    let mut stems: Vec<String> = Vec::new();
-    collect_stems(REPLAY_DIR, &mut stems);
-    stems.sort();
-    while stems.len() > MAX_MATCHES {
-        let oldest = match stems.iter().find(|s| s.as_str() != keep_stem) {
-            Some(s) => s.clone(),
-            None => break,
-        };
-        remove_match(&oldest);
-        stems.retain(|s| s != &oldest);
-    }
-}
-
 #[inline(never)]
 pub fn write_snapshot(json: &[u8]) -> Option<String> {
     let _g = dir_guard();
@@ -155,7 +99,6 @@ pub fn write_snapshot(json: &[u8]) -> Option<String> {
         println!("[smush_info] failed to write results log {:?}: {}", path, e);
         return None;
     }
-    prune_oldest(&stem);
     Some(stem)
 }
 
@@ -179,6 +122,5 @@ pub fn write_replay(stem: &str, vault_path: &str, data: &[u8]) -> bool {
         println!("[smush_info] failed to write replay {:?}: {}", path, e);
         return false;
     }
-    prune_oldest(stem);
     true
 }

@@ -131,11 +131,27 @@ pub(crate) unsafe fn emulator_vault_inert() -> bool {
     overrides::emulator_mode() && vault_playback()
 }
 
+/// Eden only. After match end we keep calling FighterManager / the clock from
+/// the after-frame tick and pad latch; on Eden those soft-faults and the next
+/// fighter walk then null-calls through Aegis unload (Read64@0x38 → execute@0).
+/// Once sampling is quiesced, freeze those game calls and keep publishing the
+/// last GAME_INFO. Console is unchanged. Cleared on the next Entry.
+pub(crate) fn emulator_quiesced_freeze() -> bool {
+    overrides::emulator_mode() && hooks_quiesced()
+}
+
+/// Sentinel for "no match clock". Must not be 0: `-1.0 as u32` is 0 in Rust,
+/// which looks like time-up and re-quiesces the Eden freeze before stocks seed.
+const REMAINING_NO_CLOCK: u32 = u32::MAX;
+
 /// Live socket flags. The TCP thread must not call `FighterManager` (that races
 /// replay teardown). Stage select used to clear `is_results_screen`; replays never
 /// take that path, so the results latch stayed on for the next game.
 /// Vault playback still publishes this. SMART starts a game from these flags.
 unsafe fn refresh_reported_match() {
+    if emulator_quiesced_freeze() {
+        return;
+    }
     let mgr: *mut app::FighterManager = if FIGHTER_MANAGER_ADDR == 0 {
         std::ptr::null_mut()
     } else {
@@ -153,7 +169,7 @@ unsafe fn refresh_reported_match() {
     let remaining = if in_match || result_mode {
         get_remaining_time_as_frame()
     } else {
-        -1.0 as u32
+        REMAINING_NO_CLOCK
     };
     GAME_INFO.remaining_frames.store(remaining, Ordering::SeqCst);
 }
@@ -244,18 +260,29 @@ unsafe fn sample_live_fighter(fighter: &mut SmashlineFighterCommon) {
     {
         set_player_information(&mut *module_accessor);
     }
-    // The replay camera faults if this runs on the killing blow. The other
-    // fighter still reaches it before the death hook can pause sampling, so
-    // Vault playback on the emulator skips it for the whole match.
-    if !emulator_vault_inert() {
+    remember_emu_entry(fighter.battle_object as u64, entry_id);
+    // Eden: world_to_screen soft-faults around fighter teardown. Console keeps it.
+    if !overrides::emulator_mode() && !emulator_vault_inert() {
         store_screen_position(module_accessor, seed_idx);
     }
-    remember_emu_entry(fighter.battle_object as u64, entry_id);
     // Do not sample openings while stocks are still the zero default.
     if NEED_STOCK_SEED[seed_idx].load(Ordering::SeqCst) {
         return;
     }
+    // Eden + Aegis: module reads across Pyra↔Mythra NRO swaps poison the next
+    // unload walk (Read64@0x38). Stocks still come from seed + death counting.
+    if overrides::emulator_mode() && emulator_is_aegis(module_accessor) {
+        return;
+    }
     match_feed::capture(module_accessor, seed_idx);
+}
+
+fn emulator_is_aegis(module_accessor: *mut app::BattleObjectModuleAccessor) -> bool {
+    if module_accessor.is_null() {
+        return false;
+    }
+    let kind = unsafe { get_kind(&mut *module_accessor) };
+    kind == *FIGHTER_KIND_EFLAME || kind == *FIGHTER_KIND_ELIGHT
 }
 
 fn install_results_poll_hook() {
@@ -286,8 +313,17 @@ unsafe extern "C" fn handle_pre_entry(fighter: &mut SmashlineFighterCommon) -> L
     EMU_STOCK_ELIMINATED.store(false, Ordering::SeqCst);
     let was_quiesced = HOOKS_QUIESCED.swap(false, Ordering::SeqCst);
     if was_quiesced {
+        // Drop the frozen results frame so SMART (and Eden's pad latch) do not
+        // keep publishing match-1 winners through match 2. Stocks stay 0 until
+        // Main seeds them; that also blocks stock_match_decided from re-quiescing.
+        GAME_INFO.is_results_screen.store(false, Ordering::SeqCst);
+        GAME_INFO.is_match.store(false, Ordering::SeqCst);
+        GAME_INFO.remaining_frames.store(REMAINING_NO_CLOCK, Ordering::SeqCst);
+        replay_dump::set_results(false);
         for (i, player) in GAME_INFO.players.iter().enumerate() {
             player.is_in_game.store(false, Ordering::SeqCst);
+            player.stocks.store(0, Ordering::SeqCst);
+            player.damage.store(0.0, Ordering::SeqCst);
             NEED_STOCK_SEED[i].store(false, Ordering::SeqCst);
         }
         release_fighter_hooks_for_new_match();
@@ -430,6 +466,10 @@ fn emulator_note_stock_loss(fighter: &SmashlineFighterCommon) {
     stocks.store(next, Ordering::SeqCst);
     if prev > 0 && next == 0 {
         EMU_STOCK_ELIMINATED.store(true, Ordering::SeqCst);
+        // Stop Main sampling and Manager/clock probes before Aegis teardown,
+        // not after the deferred results poll (too late for the unload walk).
+        GAME_INFO.is_results_screen.store(true, Ordering::SeqCst);
+        quiesce_fighter_hooks();
     }
 }
 
@@ -846,7 +886,7 @@ lazy_static! {
 
 static LARGE_STACK_FLUSH_SPAWNED: AtomicBool = AtomicBool::new(false);
 
-/// Openings serde + SD write + prune must not run on L2C or 64KB plugin threads. Spawn 1MB.
+/// Openings serde + SD write must not run on L2C or 64KB plugin threads. Spawn 1MB.
 fn request_large_stack_flush() {
     let pending = {
         let state = match MATCH_TICK.lock() {
@@ -933,11 +973,42 @@ fn tick_match_once_per_frame() {
     // Stocks first, so the dump below records the winner. Still no
     // FighterInformation until the deadline and result mode.
     poll_deferred_results();
+    // Eden: after quiesce, do not touch FighterManager / the clock. Dump and
+    // the replay pump may still run; GAME_INFO stays frozen until Entry.
+    if emulator_quiesced_freeze() {
+        emu_tick_quiesced_dump_only();
+        return;
+    }
     tick_match_state(true);
     // Same values for every fighter in the frame. A pending KO-camera read
     // still skips this, so the results timer is not published during that wait.
     if RESULT_POLL_NOT_BEFORE.load(Ordering::SeqCst) == 0 {
         unsafe { refresh_reported_match() };
+    }
+}
+
+/// Eden post-match path: pump / flush only. No Manager, no clock, no match-state.
+fn emu_tick_quiesced_dump_only() {
+    let (pending, pump) = {
+        let state = match MATCH_TICK.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let save_menu = unsafe { !vault_playback() };
+        let pump = should_pump_replay(
+            replay_submit_offset(),
+            replay_dump::direct_wait_active(),
+            save_menu,
+        );
+        (state.pending_dump, pump)
+    };
+    if pump {
+        unsafe { pump_replay_save() };
+    } else {
+        unsafe { end_replay_pump() };
+    }
+    if pending {
+        request_large_stack_flush();
     }
 }
 
@@ -1034,8 +1105,16 @@ unsafe fn update_match_state(state: &mut MatchTickState, on_game_thread: bool) {
     let game_over = state.saw_match && is_game_over(is_results, is_match);
     // Clock at 0 or last stock ends stat sampling. Sudden death is discarded.
     // Screen position is not part of this and keeps updating on Main.
-    let time_up = is_match && GAME_INFO.remaining_frames.load(Ordering::SeqCst) == 0;
-    let match_finished = is_results || time_up || stock_match_decided();
+    // Stale stocks from the previous match look like a winner until Main seeds
+    // the new ones. Counting that would re-quiesce on Eden and freeze results.
+    let awaiting_stock_seed = (0..GAME_INFO.players.len()).any(|i| {
+        GAME_INFO.players[i].is_in_game.load(Ordering::SeqCst) && NEED_STOCK_SEED[i].load(Ordering::SeqCst)
+    });
+    let remaining_now = GAME_INFO.remaining_frames.load(Ordering::SeqCst);
+    // REMAINING_NO_CLOCK is not 0. Do not treat Entry/seed frames as time-up.
+    let time_up = is_match && !awaiting_stock_seed && remaining_now == 0;
+    let match_finished =
+        is_results || time_up || (!awaiting_stock_seed && stock_match_decided());
     // gstack-shortcut(dec-6ea7e982-17b2-4d92-824f-8fa6f2edd87d): 6/10, upgrade when Spirits, Classic, and World of Light menu ids are known
     let entry_count = if mgr.is_null() {
         0
@@ -1105,7 +1184,7 @@ unsafe fn update_match_state(state: &mut MatchTickState, on_game_thread: bool) {
     }
 
     if !is_match {
-        GAME_INFO.remaining_frames.store(-1.0 as u32, Ordering::SeqCst);
+        GAME_INFO.remaining_frames.store(REMAINING_NO_CLOCK, Ordering::SeqCst);
         GAME_INFO.is_match.store(false, Ordering::SeqCst);
         for player in &GAME_INFO.players {
             player.is_in_game.store(false, Ordering::SeqCst);

@@ -38,8 +38,10 @@ pub use emulator_mode::{parse_emulator_mode, resolve_emulator_mode, EmulatorMode
 
 mod replay_save;
 pub use replay_save::{
-    abandon_save_for_menu, clear_results_session, new_match_resets_save, pause_deadline,
-    save_wait_result, should_arm_save, should_pump_replay, should_submit, SaveWait, PAUSE_GAP_MS,
+    abandon_save_for_menu, clear_results_session, is_vault_replay_name, new_match_resets_save,
+    pause_deadline, save_wait_result, should_arm_save, should_pump_replay, should_submit,
+    vault_names_to_delete, vault_replay_basename, vault_replay_dir, SaveWait, PAUSE_GAP_MS,
+    VAULT_REPLAY_CAP, VAULT_REPLAY_DIR, VAULT_REPLAY_PRE_ARM_CAP,
 };
 
 #[derive(Serialize, Deserialize, Debug)]

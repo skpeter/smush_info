@@ -26,7 +26,7 @@ After the results screen comes up, the plugin calls the game's replay save direc
 sd:/ultimate/smush_info/replays/{name}/
 ```
 
-Copy that file into `save_data/replay/` if you want it back in the game, and keep the name. The results JSON sits in the same folder. Once the copy is on the SD card, the Vault copy is deleted so the console save does not fill up.
+The results JSON sits in the same folder. The replay stays in the Vault so you can play it back on the console; the plugin keeps at most 50 there and drops the oldest when a new one is saved. SD copies are not limited.
 
 Going Home pauses the wait. Watching a replay in the Vault does not trigger a save.
 
