@@ -528,15 +528,13 @@ unsafe fn read_results_if_ready() -> bool {
         arm_clock_zero();
         return true;
     }
-    let count = (FighterManager::entry_count(mgr) as usize).min(GAME_INFO.players.len());
-    for entry in 0..count {
-        let fighter_information = FighterManager::get_fighter_information(
-            mgr,
-            app::FighterEntryID(entry as i32),
-        ) as *mut app::FighterInformation;
-        if fighter_information.is_null() {
+    for entry in 0..GAME_INFO.players.len() {
+        if !GAME_INFO.players[entry].is_in_game.load(Ordering::SeqCst) {
             continue;
         }
+        let Some(fighter_information) = fighter_information_checked(mgr, entry as i32) else {
+            continue;
+        };
         let stocks = FighterInformation::stock_count(fighter_information) as u32;
         let sd_count = FighterInformation::suicide_count(fighter_information, 0) as u32;
         let player = &GAME_INFO.players[entry];
@@ -886,7 +884,12 @@ lazy_static! {
 
 static LARGE_STACK_FLUSH_SPAWNED: AtomicBool = AtomicBool::new(false);
 
-/// Openings serde + SD write must not run on L2C or 64KB plugin threads. Spawn 1MB.
+lazy_static! {
+    /// Wakes the one dump worker. `true` means a flush was requested.
+    static ref FLUSH_WAKE: (Mutex<bool>, std::sync::Condvar) =
+        (Mutex::new(false), std::sync::Condvar::new());
+}
+
 fn request_large_stack_flush() {
     let pending = {
         let state = match MATCH_TICK.lock() {
@@ -901,15 +904,43 @@ fn request_large_stack_flush() {
     if LARGE_STACK_FLUSH_SPAWNED.swap(true, Ordering::SeqCst) {
         return;
     }
+    let (lock, cvar) = &*FLUSH_WAKE;
+    let mut requested = match lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *requested = true;
+    cvar.notify_one();
+}
+
+/// Started once from `main`. Never exits.
+fn start_dump_worker() {
     let spawn = std::thread::Builder::new()
         .name("smush_stats_dump".into())
         .stack_size(1024 * 1024)
-        .spawn(|| {
-            flush_match_snapshot();
-            LARGE_STACK_FLUSH_SPAWNED.store(false, Ordering::SeqCst);
-        });
+        .spawn(dump_worker_loop);
     if let Err(e) = spawn {
-        println!("[smush_info] stats dump thread spawn failed: {}", e);
+        println!("[smush_info] stats dump worker spawn failed: {}", e);
+    }
+}
+
+fn dump_worker_loop() {
+    let (lock, cvar) = &*FLUSH_WAKE;
+    loop {
+        {
+            let mut requested = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while !*requested {
+                requested = match cvar.wait(requested) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            *requested = false;
+        }
+        flush_match_snapshot();
         LARGE_STACK_FLUSH_SPAWNED.store(false, Ordering::SeqCst);
     }
 }
@@ -1313,6 +1344,26 @@ pub(crate) fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> 
 
 pub static mut FIGHTER_MANAGER_ADDR: usize = 0;
 
+pub(crate) unsafe fn fighter_information_checked(
+    mgr: *mut app::FighterManager,
+    entry_id: i32,
+) -> Option<*mut app::FighterInformation> {
+    if mgr.is_null() || entry_id < 0 {
+        return None;
+    }
+    let info = FighterManager::get_fighter_information(mgr, app::FighterEntryID(entry_id))
+        as *mut app::FighterInformation;
+    if fighter_information_ptr_ok(info as usize) {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+fn fighter_information_ptr_ok(addr: usize) -> bool {
+    addr >= 0x1_0000 && addr & 7 == 0 && addr >> 48 == 0
+}
+
 pub unsafe fn set_player_information(module_accessor: &mut app::BattleObjectModuleAccessor) {
     let entry_id = WorkModule::get_int(module_accessor, *FIGHTER_INSTANCE_WORK_ID_INT_ENTRY_ID) as i32;
     if entry_id < 0 {
@@ -1326,13 +1377,9 @@ pub unsafe fn set_player_information(module_accessor: &mut app::BattleObjectModu
     if mgr.is_null() {
         return;
     }
-    let fighter_information = FighterManager::get_fighter_information(
-        mgr, 
-        app::FighterEntryID(entry_id)
-    ) as *mut app::FighterInformation;
-    if fighter_information.is_null() {
+    let Some(fighter_information) = fighter_information_checked(mgr, entry_id) else {
         return;
-    }
+    };
 
     let character = kind_to_char(get_kind(module_accessor)) as u32;
     let damage = DamageModule::damage(module_accessor, 0);
@@ -1666,6 +1713,7 @@ pub fn main() {
     install_results_poll_hook();
     install_fighter_status_hooks();
 
+    start_dump_worker();
     std::thread::spawn(match_net::server_supervisor);
 
     std::thread::spawn(|| {

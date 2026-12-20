@@ -38,6 +38,8 @@ smush_info requires you to have the following Skyline plugins downloaded and ins
 - [Smashline V2](https://github.com/HDR-Development/smashline/releases) (`libsmashline_plugin.nro`)
 - [libnro_hook](https://github.com/ultimate-research/nro-hook-plugin/releases)
 
+We recommend [Ozone](https://github.com/WuBoytH/ozone) instead of the original Skyline loader. It runs Skyline plugins as they are, and it fixes a logging bug in Skyline that can crash the game.
+
 Do not install `libacmd_hook.nro` alongside Smashline. Both hook the same thing and the game will crash when a match loads.
 
 # Settings

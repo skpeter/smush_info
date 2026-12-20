@@ -247,7 +247,8 @@ fn start_server() -> Result<(), i64> {
         println!("[smush_info] match socket listening on 4242");
         let (incoming_tx, incoming_rx) = std::sync::mpsc::channel();
         let accept_listener = listener_socket;
-        std::thread::spawn(move || accept_clients(accept_listener, incoming_tx));
+        let accept_thread = std::thread::spawn(move || accept_clients(accept_listener, incoming_tx));
+        let mut accept_thread = Some(accept_thread);
 
         let mut clients: Vec<MatchClient> = Vec::new();
         loop {
@@ -281,6 +282,9 @@ fn start_server() -> Result<(), i64> {
                             close_socket_if_open(&mut client.socket);
                         }
                         close_socket_if_open(&mut listener_socket);
+                        if let Some(handle) = accept_thread.take() {
+                            let _ = handle.join();
+                        }
                         return Err(54);
                     }
                 }
