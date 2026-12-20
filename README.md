@@ -4,8 +4,6 @@ A Smash Ultimate mod that tells other programs what's happening in your match, l
 
 Run it on your modded Switch, and tools on your PC (stream overlays, bracket helpers, stat trackers) can see who's playing, their characters, percents, stocks, and more as the game goes on. It also saves your replays to the SD card automatically, so you never lose a set you wanted to keep.
 
-I've tacked a whole bunch of stuff onto this for [ssbu-stream-automation](https://github.com/sticks-stuff/ssbu-stream-automation). Not my best code but it works.
-
 ## What it does
 
 - **Live match info** - Characters, skins, percents, stocks, teams, the timer, and where each player is on screen. Your PC tools connect to the Switch and get updates as they happen.
@@ -109,8 +107,6 @@ Original authors:
 
 The 1v1 stats are a port of ReFramed's stats. If you show these numbers on a stream overlay, please credit **Vye** (Vye#0547) and **TheComet** (TheComet#5387).
 
-Seems jam1garner has left the scene so I don't feel particularly comfortable asking them licensing questions, but consider everything I've added to this project GPLv3.
-
 ---
 
 # Technical details
@@ -126,9 +122,31 @@ The plugin listens on port **4242** on the Switch.
 
 Both can be connected at once. The server restarts on its own after the game is suspended or the console sleeps.
 
-For the shape of the JSON, see [example.json](example.json), which is a finished 1v1. The live feed is that object; the results file adds `game_version` and `openings`, which are also in the sample.
+## What gets exported
 
-`player.team` is `-1` outside team battle and `0`–`3` during team battle.
+[example.json](example.json) is a sample of a finished 1v1 with the same fields the plugin sends (the values are made up). The live feed is that object without the last two keys; the results file next to each replay is the whole thing, including `game_version` and `openings`.
+
+**Match:** `stage`, `remaining_frames` (timer, in frames), `current_menu`, `is_match`, `is_results_screen`, and `arena_id` (online arena, or `null`). `hid_*` are controller-hook counters, useful for debugging.
+
+**Each player** (always 8 entries; unused ones have `is_in_game: false`): `name`, `character`, `skin`, `is_cpu`, `stocks`, `damage` (current percent), `self_destructs`, `x` / `y` (position on screen), `team` (`-1` outside team battle, `0`–`3` in it), and `hero_menu_*` (Hero's command menu).
+
+**1v1 stats** (each player; zero in other modes or with `disable_stats`):
+
+| Field | Meaning |
+| --- | --- |
+| `neutral_wins` / `neutral_losses` | Openings this player got / gave up |
+| `non_killing_wins` | Openings that did not end in a KO |
+| `stage_control` | Frames this player was closer to stage center while both were in neutral (60 per second) |
+| `avg_damage_per_opening` | Damage dealt divided by openings won |
+| `top_opener`, `top_opener_name` | The move that started the most openings (hash and readable name) |
+| `avg_death`, `earliest_death`, `latest_death` | Percents this player died at |
+| `damage_dealt` / `damage_taken` | Total damage this match |
+| `stocks_taken` | Stocks taken from the opponent, not counting their self-destructs |
+| `match_self_destructs` | This player's self-destructs this match |
+
+**`openings`** (results file only): every opening per fighter. Key `"0"` is the first in-game player in `players`, `"1"` the second. Each entry has the opener move (`opener` hash and `name`), the opponent's percent at the start and end (`damage_start`, `damage_end`), whether it `killed`, and the move hashes in the combo (`moves`).
+
+Character and stage values are the game's internal ids.
 
 ## Replay saving
 
