@@ -67,20 +67,15 @@ extern "C" {
     pub fn get_remaining_time_as_frame() -> u32;
 
     #[link_name = "\u{1}_ZN3app17sv_camera_manager15world_to_screenERKN3phx8Vector3fEb"]
-    pub fn world_to_screen(vec: *const Vector3f, unk: bool) -> Float32x2;
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct Float32x2 {
-    pub x: f32,
-    pub y: f32,
+    /// Returns x and y packed in the low 64 bits of v0. A `repr(C)` pair of f32
+    /// would be read from s0 and s1, and s1 is not part of the result.
+    pub fn world_to_screen(vec: *const Vector3f, unk: bool) -> f64;
 }
 
 fn as_pixels(vec: Vector3f) -> Vector2f {
     unsafe {
-        let screen = world_to_screen(&vec, true);
-        Vector2f { x: screen.x, y: screen.y }
+        let packed = world_to_screen(&vec, true).to_bits();
+        Vector2f { x: f32::from_bits(packed as u32), y: f32::from_bits((packed >> 32) as u32) }
     }
 }
 
@@ -607,7 +602,9 @@ fn arm_stock_result() {
         };
         let latched = state.stats_latched && !state.stats_dumped;
         let cooldown_ok = state.ticks_since_dump >= SNAPSHOT_COOLDOWN_TICKS;
-        if (latched || cooldown_ok) && !state.pending_dump {
+        if unsafe { vault_playback() } {
+            state.skip_results_file();
+        } else if (latched || cooldown_ok) && !state.pending_dump {
             state.pending_dump = true;
             state.pending_openings = latched;
         }
@@ -676,9 +673,10 @@ fn collect_players(filter_invalid: bool, out: &mut [PlayerSnap; 8]) -> usize {
             character: p.character.load(Ordering::SeqCst),
         };
         if filter_invalid {
-            let in_game = p.is_in_game.load(Ordering::SeqCst);
-            let cpu = p.is_cpu.load(Ordering::SeqCst);
-            if !(in_game || cpu) {
+            // CPUs are marked in game at Entry like anyone else. `is_cpu` stays
+            // set after a match, so counting it here let two CPUs from the last
+            // match look like a finished one while the next was loading.
+            if !p.is_in_game.load(Ordering::SeqCst) {
                 continue;
             }
         }
@@ -876,6 +874,15 @@ impl MatchTickState {
             pending_reopen: false,
         }
     }
+
+    /// A Vault replay ended. That game was recorded when it was played, so it
+    /// counts as written. A dump still pending from a real match is left alone.
+    fn skip_results_file(&mut self) {
+        self.dumped_this_match = true;
+        if self.stats_latched {
+            self.stats_dumped = true;
+        }
+    }
 }
 
 lazy_static! {
@@ -979,14 +986,44 @@ fn flush_match_snapshot() {
 
 static LAST_MATCH_TICK_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// 13.0.5 main loop, the instruction after `bl 0x3747820`. That call is the
-/// frame walk whose stack contains the fighter iteration. Running the tick
-/// here is on the main thread, after that walk has returned.
-const AFTER_FRAME_TICK_OFFSET: usize = 0x2c5cf0;
+/// A function the main loop (`0x3747820`) calls once per iteration, on the main
+/// thread, after the fighters have updated. Menus and the results screen take
+/// it too. The main loop itself never returns during play, so there is no
+/// "after the main loop" instruction to hook.
+static mut AFTER_FRAME_TICK_OFFSET: usize = 0x37cc130;
 
-#[skyline::hook(offset = AFTER_FRAME_TICK_OFFSET, inline)]
-unsafe fn after_frame_tick(_ctx: &InlineCtx) {
+/// First instructions of that function on 13.0.5. The 13.0.4 offset is predicted.
+static AFTER_FRAME_TICK_CODE: &[u8] = &[
+    0xFF, 0x83, 0x01, 0xD1, 0xF7, 0x13, 0x00, 0xF9, 0xF6, 0x57, 0x03, 0xA9, 0xF4, 0x4F, 0x04, 0xA9,
+    0xFD, 0x7B, 0x05, 0xA9, 0xFD, 0x43, 0x01, 0x91, 0xF3, 0x03, 0x00, 0xAA, 0xE0, 0xA3, 0x00, 0x91,
+];
+
+#[skyline::hook(offset = AFTER_FRAME_TICK_OFFSET)]
+unsafe fn after_frame_tick(this: u64) -> u64 {
     tick_match_once_per_frame();
+    call_original!(this)
+}
+
+/// Confirms the built-in offset, or finds the function by its code when the
+/// offset is wrong for this version. False means it must not be hooked.
+unsafe fn locate_after_frame_tick(text: &[u8]) -> bool {
+    let at = AFTER_FRAME_TICK_OFFSET;
+    if text.get(at..at + AFTER_FRAME_TICK_CODE.len()) == Some(AFTER_FRAME_TICK_CODE) {
+        return true;
+    }
+    match find_subsequence(text, AFTER_FRAME_TICK_CODE) {
+        Some(offset) => {
+            AFTER_FRAME_TICK_OFFSET = offset;
+            true
+        }
+        None => false,
+    }
+}
+
+/// True when the tick ran in the last `within_ms`.
+pub(crate) fn after_frame_tick_is_live(within_ms: u64) -> bool {
+    let last = LAST_MATCH_TICK_MS.load(Ordering::SeqCst);
+    last != u64::MAX && mono_ms().saturating_sub(last) < within_ms
 }
 
 fn tick_match_once_per_frame() {
@@ -1133,14 +1170,17 @@ unsafe fn update_match_state(state: &mut MatchTickState, on_game_thread: bool) {
         state.saw_match = true;
     }
 
-    let game_over = state.saw_match && is_game_over(is_results, is_match);
-    // Clock at 0 or last stock ends stat sampling. Sudden death is discarded.
-    // Screen position is not part of this and keeps updating on Main.
-    // Stale stocks from the previous match look like a winner until Main seeds
-    // the new ones. Counting that would re-quiesce on Eden and freeze results.
+    // Stocks are 0 until Main seeds each fighter after Entry, so one seeded
+    // fighter looks like the winner. Counting that wrote the results file at the
+    // start of the match, and re-quiesced on Eden.
     let awaiting_stock_seed = (0..GAME_INFO.players.len()).any(|i| {
         GAME_INFO.players[i].is_in_game.load(Ordering::SeqCst) && NEED_STOCK_SEED[i].load(Ordering::SeqCst)
     });
+    let game_over = state.saw_match
+        && (is_results || !awaiting_stock_seed)
+        && is_game_over(is_results, is_match);
+    // Clock at 0 or last stock ends stat sampling. Sudden death is discarded.
+    // Screen position is not part of this and keeps updating on Main.
     let remaining_now = GAME_INFO.remaining_frames.load(Ordering::SeqCst);
     // REMAINING_NO_CLOCK is not 0. Do not treat Entry/seed frames as time-up.
     let time_up = is_match && !awaiting_stock_seed && remaining_now == 0;
@@ -1207,7 +1247,10 @@ unsafe fn update_match_state(state: &mut MatchTickState, on_game_thread: bool) {
         if is_results {
             GAME_INFO.is_results_screen.store(true, Ordering::SeqCst);
         }
-        if !state.pending_dump {
+        if vault_playback() {
+            state.skip_results_file();
+            match_feed::set_sampling(false);
+        } else if !state.pending_dump {
             state.pending_dump = true;
             state.pending_openings = state.stats_latched;
             match_feed::set_sampling(false);
@@ -1217,9 +1260,13 @@ unsafe fn update_match_state(state: &mut MatchTickState, on_game_thread: bool) {
     if !is_match {
         GAME_INFO.remaining_frames.store(REMAINING_NO_CLOCK, Ordering::SeqCst);
         GAME_INFO.is_match.store(false, Ordering::SeqCst);
-        for player in &GAME_INFO.players {
-            player.is_in_game.store(false, Ordering::SeqCst);
-            player.team.store(-1, Ordering::SeqCst);
+        // The final stock read runs seconds after the last death and skips
+        // anyone not marked in game. Results mode can start before it.
+        if !(await_result_stocks && is_results) {
+            for player in &GAME_INFO.players {
+                player.is_in_game.store(false, Ordering::SeqCst);
+                player.team.store(-1, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1443,12 +1490,14 @@ unsafe fn apply_version_offsets() {
         PLAYER_TAG_OFFSET = 0x52C5758;
         MENU_OFFSET = 0x53050f0;
         STAGE_SELECTED_OFFSET = 0x23355d4;
+        AFTER_FRAME_TICK_OFFSET = 0x37cc130;
         println!("[smush_info] game {} — using 13.0.5 offsets", version);
     } else {
         PLAYER_SAVE_OFFSET = 0x5313510;
         PLAYER_TAG_OFFSET = 0x52C4758;
         MENU_OFFSET = 0x53040f0;
         STAGE_SELECTED_OFFSET = 0x2335184;
+        AFTER_FRAME_TICK_OFFSET = 0x37cbb80;
         println!("[smush_info] game {} — using 13.0.4 offsets", version);
     }
     replay_task::apply_version_offsets(use_13_0_5);
@@ -1677,7 +1726,7 @@ pub fn main() {
     }
 
     search_offsets();
-    unsafe {
+    let tick_found = unsafe {
         PLAYER_SAVE_ADDRESS = offset_to_addr(PLAYER_SAVE_OFFSET) as *const u64;
         let text_ptr = getRegionAddress(Region::Text) as *const u8;
         let text_size = (getRegionAddress(Region::Rodata) as usize) - (text_ptr as usize);
@@ -1691,7 +1740,8 @@ pub fn main() {
         if let Some(offset) = find_subsequence(text, OFFSET3_SEARCH_CODE) {
             OFFSET3 = offset;
         }
-    }
+        locate_after_frame_tick(text)
+    };
 
     skyline::install_hooks!(
         some_strlen_thing,
@@ -1702,9 +1752,13 @@ pub fn main() {
         special_lw_open_command_hook,
         special_lw_close_window_hook,
         special_lw_decide_command_hook,
-        special_lw_select_index_hook,
-        after_frame_tick
+        special_lw_select_index_hook
     );
+    if tick_found {
+        skyline::install_hook!(after_frame_tick);
+    } else {
+        println!("[smush_info] once-per-frame function not found; match state and results files are off");
+    }
     replay_dump::install();
     // Main samples a live 1v1. The winner stock read waits out the KO camera
     // and runs from the after-frame tick, once the results screen is up.

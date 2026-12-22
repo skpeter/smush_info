@@ -65,6 +65,18 @@ CODE_PATTERNS = [
         "hardcoded in lib.rs, hook is the BL just before this epilogue",
     ),
     (
+        # Called once per main loop iteration, on the main thread, after the
+        # fighters update. In menus and on the results screen too.
+        "AFTER_FRAME_TICK",
+        bytes([
+            0xFF, 0x83, 0x01, 0xD1, 0xF7, 0x13, 0x00, 0xF9, 0xF6, 0x57, 0x03, 0xA9,
+            0xF4, 0x4F, 0x04, 0xA9, 0xFD, 0x7B, 0x05, 0xA9, 0xFD, 0x43, 0x01, 0x91,
+            0xF3, 0x03, 0x00, 0xAA, 0xE0, 0xA3, 0x00, 0x91,
+        ]),
+        0,
+        "hardcoded in lib.rs, checked at boot",
+    ),
+    (
         # void submit(Task* this). When [this+0xfc] is 0 it builds
         # save:/save_data/replay/...replay....bin and enqueues it. The ADRP of
         # that directory is inside an earlier state, not this entry.

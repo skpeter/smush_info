@@ -162,8 +162,8 @@ unsafe fn start_replay_task() -> bool {
 
 /// One pump about every frame. The menu does this until `task+0x108` is 1 or 2.
 /// Submit is a later state; calling it here overwrites the callback state 1 queued.
-/// Also called from the pad hook: the results screen does not return through
-/// `after_frame_tick`, so this is what advances the save there.
+/// Called from `after_frame_tick`. The pad hook calls it only when that tick is
+/// not running.
 #[inline(never)]
 pub(crate) unsafe fn pump_replay_save() {
     if PUMP_BUSY.swap(true, Ordering::SeqCst) {

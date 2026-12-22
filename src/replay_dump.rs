@@ -609,6 +609,8 @@ fn finish_close(cap: Capture) {
 const OE_FOCUS_OUT: i32 = 2;
 const OE_FOCUS_BG: i32 = 3;
 const HID_DUMP_WAIT_MS: u128 = 6000;
+/// No tick for this long means the pad polls take over the save pump.
+const TICK_STALL_MS: u64 = 1000;
 const HID_SESSION_MAX_MS: u128 = 60_000;
 
 fn hid_phase_name(phase: HidPhase) -> &'static str {
@@ -634,10 +636,12 @@ fn note_npad_hit() {
 }
 
 fn pump_save_from_pad() {
-    // `after_frame_tick` is the return from the fighter walk. The results
-    // screen does not take that call, so the save task never advances there.
-    // Pad polls still run. The pump's own 16ms gate keeps the results-menu
-    // rate, and only while a dump wait is already armed.
+    // `after_frame_tick` pumps the save, on the results screen too. Pad polls
+    // only stand in when that hook is missing or has stopped, so the task is
+    // never stepped, or built twice, from two places.
+    if crate::after_frame_tick_is_live(TICK_STALL_MS) {
+        return;
+    }
     unsafe {
         if crate::vault_playback() || !direct_wait_active() {
             return;
@@ -852,8 +856,7 @@ fn on_npad_poll() {
     let now = Instant::now();
     let dump_ok = st.dump_ok();
     if live {
-        // The after-frame tick does not run on the results screen, so
-        // `set_results` never latches this. Pad polls arm the direct pump.
+        // Pad polls arm the direct pump. The after-frame tick steps it.
         st.results = true;
         st.logged_live_drop = false;
         st.begin_hid_session();
