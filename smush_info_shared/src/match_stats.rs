@@ -157,6 +157,49 @@ pub fn should_arm_clock_zero(latched: bool, dumped: bool, pending: bool) -> bool
     latched && !dumped && !pending
 }
 
+/// Count to publish as soon as a fighter dies, before the game's own count can
+/// be read. `None` leaves it alone: sudden death (clock at 0) is not recorded,
+/// and a count of 0 is a mode without stocks or a fighter already out.
+pub fn stocks_after_death(stocks: u32, remaining_frames: u32) -> Option<u32> {
+    if remaining_frames == 0 {
+        return None;
+    }
+    stocks.checked_sub(1)
+}
+
+/// Samples to skip after a swap. Half a second at one sample per frame.
+const FORM_SETTLE_SAMPLES: u32 = 30;
+
+/// Pokemon Trainer and Aegis are several fighters on one entry. Around a swap
+/// the percent read can be wrong for a moment, and the return to the real value
+/// would count as damage taken. Samples resume once one form has been the only
+/// one reporting for a while. The percent change across the gap still counts.
+#[derive(Clone, Copy)]
+pub struct FormGate {
+    object: u64,
+    skip: u32,
+}
+
+impl FormGate {
+    pub const fn new() -> Self {
+        Self { object: 0, skip: 0 }
+    }
+
+    /// False while this sample should be ignored.
+    pub fn accept(&mut self, object: u64) -> bool {
+        if self.object != object {
+            let first = self.object == 0;
+            self.object = object;
+            self.skip = if first { 0 } else { FORM_SETTLE_SAMPLES };
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        true
+    }
+}
+
 /// Sorted pair of entry ids that are in-game. Exactly two required.
 pub fn active_entry_pair(in_game: [bool; 8]) -> Option<[usize; 2]> {
     let mut first = None;
@@ -821,6 +864,42 @@ mod tests {
         assert_eq!(summary[0].stocks_taken, 1);
         assert!(stats.openings()[0][0].killed);
         assert_eq!(summary[0].non_killing_wins, 0);
+    }
+
+    #[test]
+    fn a_death_lowers_the_published_count_right_away() {
+        assert_eq!(stocks_after_death(3, 14677), Some(2));
+        assert_eq!(stocks_after_death(1, 14677), Some(0));
+        assert_eq!(stocks_after_death(0, 14677), None);
+        assert_eq!(stocks_after_death(1, 0), None);
+    }
+
+    #[test]
+    fn a_swap_does_not_count_the_percent_again() {
+        let mut stats = MatchStats::new();
+        let mut gate = FormGate::new();
+        let mut feed = |object: u64, damage: f32| {
+            if gate.accept(object) {
+                step(&mut stats, FrameSample::neutral(0.0), FrameSample::neutral(damage));
+            }
+        };
+        feed(1, 0.0);
+        feed(1, 40.0);
+        feed(2, 0.0);
+        feed(1, 40.0);
+        feed(2, 0.0);
+        for _ in 0..FORM_SETTLE_SAMPLES {
+            feed(2, 40.0);
+        }
+        feed(2, 52.0);
+        assert_eq!(stats.summary()[1].damage_taken, 52.0);
+        assert_eq!(stats.summary()[0].damage_dealt, 52.0);
+    }
+
+    #[test]
+    fn a_single_form_is_never_skipped() {
+        let mut gate = FormGate::new();
+        assert!((0..100).all(|_| gate.accept(7)));
     }
 
     #[test]

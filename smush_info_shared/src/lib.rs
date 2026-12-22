@@ -16,9 +16,9 @@ pub use atomic_text::AtomicText;
 
 mod match_stats;
 pub use match_stats::{
-    active_entry_pair, map_status, should_arm_clock_zero, should_write_stats_snapshot, slot_for_entry,
+    active_entry_pair, map_status, should_arm_clock_zero, should_write_stats_snapshot, slot_for_entry, stocks_after_death,
     tick_owner_entry,
-    FighterSummary, FrameSample, MatchStats, OpeningRecord, Phase,
+    FighterSummary, FormGate, FrameSample, MatchStats, OpeningRecord, Phase,
 };
 
 mod move_names;
@@ -73,7 +73,7 @@ pub struct Player {
     pub hero_menu_open: AtomicBool,
     pub hero_menu_selected: AtomicBool,
     pub hero_menu_selection: AtomicU32,
-    /// Team index from `TeamModule::team_no`: 0–3 in team battle, -1 otherwise.
+    /// Team index: 0–3 in team battle, -1 otherwise. Teammates share it.
     pub team: AtomicI32,
     #[serde(default)]
     pub neutral_wins: AtomicU32,

@@ -1,7 +1,7 @@
 use smash::app::{self, lua_bind::*};
 use smash::lib::lua_const::*;
 use smush_info_shared::{
-    active_entry_pair, display_name, map_status, slot_for_entry, Character, FrameSample, Info,
+    active_entry_pair, display_name, map_status, slot_for_entry, Character, FormGate, FrameSample, Info,
     MatchStats, OpeningRecord, Phase,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,6 +11,7 @@ static STATS_SAMPLING: AtomicBool = AtomicBool::new(false);
 /// Temporary tick owner before both fighters are marked in-game.
 static FALLBACK_TICK_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
 static STATS: Mutex<MatchStats> = Mutex::new(MatchStats::new());
+static FORMS: Mutex<[FormGate; 8]> = Mutex::new([FormGate::new(); 8]);
 
 fn lock_stats() -> std::sync::MutexGuard<'static, MatchStats> {
     STATS.lock().unwrap_or_else(|e| e.into_inner())
@@ -70,26 +71,32 @@ pub fn openings() -> [Vec<OpeningRecord>; 2] {
 pub unsafe fn capture(
     module_accessor: *mut app::BattleObjectModuleAccessor,
     entry: usize,
+    object: u64,
 ) -> bool {
-    if !STATS_SAMPLING.load(Ordering::SeqCst) {
-        return false;
-    }
     let info = crate::game_info();
-    let Some(slot) = slot_for_entry(entry, in_game_flags(info)) else {
-        return false;
-    };
     if entry >= info.players.len() {
         return false;
     }
+    if !FORMS.lock().unwrap_or_else(|e| e.into_inner())[entry].accept(object) {
+        return false;
+    }
+    // Current percent is match state, so it is published in every mode. The
+    // calculator below only runs in an eligible 1v1.
+    let damage = DamageModule::damage(module_accessor, 0);
+    info.players[entry].damage.store(damage, Ordering::SeqCst);
+    if !STATS_SAMPLING.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some(slot) = slot_for_entry(entry, in_game_flags(info)) else {
+        return false;
+    };
     let player = &info.players[entry];
     // Stored stocks only. FighterInformation on the killing-blow frame crashes
     // the KO camera. Entry, respawn, and the results poll publish stocks.
     let stocks = player.stocks.load(Ordering::SeqCst);
     let suicide_count = player.self_destructs.load(Ordering::SeqCst);
-    let damage = DamageModule::damage(module_accessor, 0);
-    player.damage.store(damage, Ordering::SeqCst);
-    // Current percent is match state. The calculator, opener names, and the
-    // openings list stay off when `disable_stats` is set.
+    // The calculator, opener names, and the openings list stay off when
+    // `disable_stats` is set.
     if !crate::overrides::stats() {
         return false;
     }

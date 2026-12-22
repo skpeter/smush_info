@@ -18,7 +18,7 @@ use smash::Vector3f;
 use smush_info_shared::{
     clear_results_session, menu_is_gameplay, new_match_resets_save,
     should_arm_clock_zero, should_pump_replay, should_write_stats_snapshot,
-    still_in_playback, Character, Info,
+    still_in_playback, stocks_after_death, Character, Info,
 };
 use lazy_static::lazy_static;
 
@@ -60,6 +60,9 @@ extern "C" {
     #[link_name = "\u{1}_ZN3app7utility8get_kindEPKNS_26BattleObjectModuleAccessorE"]
     pub fn get_kind(module_accessor: &mut app::BattleObjectModuleAccessor) -> i32;
 
+    #[link_name = "\u{1}_ZN3app16global_parameter14is_team_battleEv"]
+    pub fn is_team_battle() -> bool;
+
     #[link_name = "\u{1}_ZN3app14sv_information8stage_idEv"]
     pub fn stage_id() -> i32;
 
@@ -85,6 +88,10 @@ fn as_pixels(vec: Vector3f) -> Vector2f {
 static RESULT_POLL_NOT_BEFORE: AtomicU64 = AtomicU64::new(0);
 const RESULT_POLL_DELAY_MS: u64 = 3_000;
 const RESULT_POLL_RETRY_MS: u64 = 500;
+/// Results follow the last KO within about three seconds. Past this, the match
+/// is still going and there is no KO camera to protect.
+const KO_PAUSE_MS: u64 = 6_000;
+static LAST_DEATH_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn mono_ms() -> u64 {
     lazy_static! {
@@ -94,6 +101,7 @@ pub(crate) fn mono_ms() -> u64 {
 }
 
 fn schedule_result_poll() {
+    LAST_DEATH_MS.store(mono_ms(), Ordering::SeqCst);
     if RESULT_POLL_NOT_BEFORE.load(Ordering::SeqCst) == u64::MAX {
         return;
     }
@@ -177,10 +185,17 @@ unsafe extern "C" fn poll_results_after_ko(fighter: &mut SmashlineFighterCommon)
     // Match tick, FighterManager, and the clock run after the frame walk.
     // Calling them from this line left the update with a null link or a null
     // vtable (01793405989, 01793406769).
-    if RESULT_POLL_NOT_BEFORE.load(Ordering::SeqCst) != 0 {
+    if RESULT_POLL_NOT_BEFORE.load(Ordering::SeqCst) != 0 && !match_outlived_ko() {
         return;
     }
     sample_live_fighter(fighter);
+}
+
+/// With three or more players an eliminated fighter never respawns to end the
+/// KO pause, and the others play on. The stock read stays pending for results.
+fn match_outlived_ko() -> bool {
+    match_feed::active_pair(&GAME_INFO).is_none()
+        && mono_ms().saturating_sub(LAST_DEATH_MS.load(Ordering::SeqCst)) >= KO_PAUSE_MS
 }
 
 /// Winner stocks, after the killing blow. `handle_pre_dead` only stores the
@@ -249,13 +264,32 @@ unsafe fn sample_live_fighter(fighter: &mut SmashlineFighterCommon) {
     // before article setup (01794010404). Seed them here once Entry has left,
     // so the live feed and MatchStats still see the starting stock count.
     let seed_idx = entry_id as usize;
+    let is_nana = !module_accessor.is_null()
+        && get_kind(&mut *module_accessor) == *FIGHTER_KIND_NANA;
+    // Nana shares Popo's entry. Its stocks, percent, and position are his.
+    if is_nana {
+        remember_object(&NANA_OBJECTS, fighter.battle_object as u64, seed_idx);
+        return;
+    }
     if status != *FIGHTER_STATUS_KIND_ENTRY
         && !module_accessor.is_null()
         && NEED_STOCK_SEED[seed_idx].swap(false, Ordering::SeqCst)
     {
         set_player_information(&mut *module_accessor);
+        // This respawn may have used a teammate's stock.
+        if match_feed::active_pair(&GAME_INFO).is_none() {
+            STOCK_REFRESH.store(0xff & !(1 << seed_idx), Ordering::SeqCst);
+        }
+    } else if status != *FIGHTER_STATUS_KIND_ENTRY
+        && STOCK_REFRESH.fetch_and(!(1 << seed_idx), Ordering::SeqCst) & (1 << seed_idx) != 0
+    {
+        refresh_stocks(entry_id);
     }
-    remember_emu_entry(fighter.battle_object as u64, entry_id);
+    // A benched Pokemon or Aegis form shares its partner's entry. Only the one
+    // whose death costs the stock is remembered.
+    if status != *FIGHTER_STATUS_KIND_STANDBY {
+        remember_object(&OBJECTS, fighter.battle_object as u64, seed_idx);
+    }
     // Eden: world_to_screen soft-faults around fighter teardown. Console keeps it.
     if !overrides::emulator_mode() && !emulator_vault_inert() {
         store_screen_position(module_accessor, seed_idx);
@@ -269,7 +303,7 @@ unsafe fn sample_live_fighter(fighter: &mut SmashlineFighterCommon) {
     if overrides::emulator_mode() && emulator_is_aegis(module_accessor) {
         return;
     }
-    match_feed::capture(module_accessor, seed_idx);
+    match_feed::capture(module_accessor, seed_idx, fighter.battle_object as u64);
 }
 
 fn emulator_is_aegis(module_accessor: *mut app::BattleObjectModuleAccessor) -> bool {
@@ -308,6 +342,10 @@ unsafe extern "C" fn handle_pre_entry(fighter: &mut SmashlineFighterCommon) -> L
     EMU_STOCK_ELIMINATED.store(false, Ordering::SeqCst);
     let was_quiesced = HOOKS_QUIESCED.swap(false, Ordering::SeqCst);
     if was_quiesced {
+        for slot in OBJECTS.iter().chain(&NANA_OBJECTS).flatten() {
+            slot.store(0, Ordering::SeqCst);
+        }
+        STOCK_REFRESH.store(0, Ordering::SeqCst);
         // Drop the frozen results frame so SMART (and Eden's pad latch) do not
         // keep publishing match-1 winners through match 2. Stocks stay 0 until
         // Main seeds them; that also blocks stock_match_decided from re-quiescing.
@@ -351,12 +389,24 @@ unsafe fn mark_player_entered_from_modules(fighter: &mut SmashlineFighterCommon)
     }
     let character = kind_to_char(get_kind(module_accessor)) as u32;
     let skin = WorkModule::get_int(module_accessor, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR) as u32;
-    let team = TeamModule::team_no(module_accessor) as i32;
     GAME_INFO.players[player_num].is_in_game.store(true, Ordering::SeqCst);
     GAME_INFO.players[player_num].character.store(character, Ordering::SeqCst);
     GAME_INFO.players[player_num].skin.store(skin, Ordering::SeqCst);
-    GAME_INFO.players[player_num].team.store(team, Ordering::SeqCst);
+    STOCK_COUNTED.fetch_and(!(1 << player_num), Ordering::SeqCst);
     NEED_STOCK_SEED[player_num].store(true, Ordering::SeqCst);
+}
+
+/// Official count for a fighter that is alive and did not respawn. Only called
+/// from the live sample, outside the KO pause.
+unsafe fn refresh_stocks(entry_id: i32) {
+    if FIGHTER_MANAGER_ADDR == 0 {
+        return;
+    }
+    let mgr = *(FIGHTER_MANAGER_ADDR as *mut *mut app::FighterManager);
+    if let Some(info) = fighter_information_checked(mgr, entry_id) {
+        let player = &GAME_INFO.players[entry_id as usize];
+        player.stocks.store(FighterInformation::stock_count(info) as u32, Ordering::SeqCst);
+    }
 }
 
 unsafe extern "C" fn handle_pre_rebirth(fighter: &mut SmashlineFighterCommon) -> L2CValue {
@@ -371,10 +421,12 @@ unsafe extern "C" fn handle_pre_rebirth(fighter: &mut SmashlineFighterCommon) ->
 }
 
 unsafe extern "C" fn handle_pre_dead(fighter: &mut SmashlineFighterCommon) -> L2CValue {
-    if !hooks_quiesced() {
+    // Nana's death costs no stock and brings no KO camera. She does not respawn
+    // until Popo does, so waiting on her would stop the live sample until then.
+    if !hooks_quiesced() && !is_nana_object(fighter.battle_object as u64) {
         // The KO replay camera faults if this status calls into the fighter.
         // The entry id was stored while sampling. Count the loss from that.
-        emulator_note_stock_loss(fighter);
+        note_stock_loss(fighter);
         schedule_result_poll();
     }
     original_status(Pre, fighter, *FIGHTER_STATUS_KIND_DEAD)(fighter)
@@ -411,55 +463,77 @@ static NEED_STOCK_SEED: [AtomicBool; 8] = [
 /// instead of asking the game who is still alive.
 static EMU_STOCK_ELIMINATED: AtomicBool = AtomicBool::new(false);
 
-/// Battle object pointer seen for each entry while sampling. The death hook
-/// looks this up and does not call the game.
-static EMU_OBJECT_FOR_ENTRY: [AtomicU64; 8] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+const NO_OBJECT: AtomicU64 = AtomicU64::new(0);
+const NO_OBJECTS: [AtomicU64; 3] = [NO_OBJECT; 3];
 
-fn remember_emu_entry(object: u64, entry_id: i32) {
-    if !overrides::emulator_mode() || object == 0 || entry_id < 0 || entry_id > 7 {
-        return;
-    }
-    EMU_OBJECT_FOR_ENTRY[entry_id as usize].store(object, Ordering::SeqCst);
-}
+/// Battle objects seen for each entry while sampling: one, or one per Pokemon
+/// or Aegis form. The death hook looks this up and does not call the game.
+static OBJECTS: [[AtomicU64; 3]; 8] = [NO_OBJECTS; 8];
 
-fn emu_entry_for_object(object: u64) -> Option<usize> {
+/// Nana's battle object for each entry, so the death hook can tell her from Popo.
+static NANA_OBJECTS: [[AtomicU64; 3]; 8] = [NO_OBJECTS; 8];
+
+/// One bit per entry whose current death is already counted. Cleared on respawn.
+static STOCK_COUNTED: AtomicU64 = AtomicU64::new(0);
+
+/// One bit per entry whose official count should be read again.
+static STOCK_REFRESH: AtomicU64 = AtomicU64::new(0);
+
+fn entry_for_object(table: &[[AtomicU64; 3]; 8], object: u64) -> Option<usize> {
     if object == 0 {
         return None;
     }
-    EMU_OBJECT_FOR_ENTRY
+    table
         .iter()
-        .position(|slot| slot.load(Ordering::SeqCst) == object)
+        .position(|forms| forms.iter().any(|slot| slot.load(Ordering::SeqCst) == object))
 }
 
-/// One stock lost, from the count stored at entry or the last respawn.
-/// A final-stock self-destruct is not marked, so it counts as a stock taken.
-fn emulator_note_stock_loss(fighter: &SmashlineFighterCommon) {
-    if !overrides::emulator_mode() {
+fn is_nana_object(object: u64) -> bool {
+    entry_for_object(&NANA_OBJECTS, object).is_some()
+}
+
+fn remember_object(table: &[[AtomicU64; 3]; 8], object: u64, entry: usize) {
+    if object == 0 || entry >= table.len() || entry_for_object(table, object) == Some(entry) {
         return;
     }
-    if GAME_INFO.remaining_frames.load(Ordering::SeqCst) == 0 {
-        return;
+    // The game reuses these addresses between matches. An old Nana address must
+    // not hide another fighter's death.
+    for slot in OBJECTS.iter().chain(&NANA_OBJECTS).flatten() {
+        let _ = slot.compare_exchange(object, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
-    let Some(entry) = emu_entry_for_object(fighter.battle_object as u64) else {
+    // Newest first. The oldest of three drops out.
+    let forms = &table[entry];
+    forms[2].store(forms[1].load(Ordering::SeqCst), Ordering::SeqCst);
+    forms[1].store(forms[0].load(Ordering::SeqCst), Ordering::SeqCst);
+    forms[0].store(object, Ordering::SeqCst);
+}
+
+/// One stock lost, from the count stored at entry or the last respawn. The live
+/// feed needs it now: the official read waits for the results screen, and
+/// clients score the game on the first results frame. Rebirth and that read
+/// both overwrite this count.
+/// On the emulator there is no official read, so a final-stock self-destruct is
+/// not marked and counts as a stock taken.
+/// The next stock starts at 0%, so the live percent drops with the count.
+fn note_stock_loss(fighter: &SmashlineFighterCommon) {
+    let Some(entry) = entry_for_object(&OBJECTS, fighter.battle_object as u64) else {
         return;
     };
-    if entry >= GAME_INFO.players.len() {
+    if STOCK_COUNTED.fetch_or(1 << entry, Ordering::SeqCst) & (1 << entry) != 0 {
         return;
     }
     let stocks = &GAME_INFO.players[entry].stocks;
-    let prev = stocks.load(Ordering::SeqCst);
-    let next = prev.saturating_sub(1);
+    let remaining = GAME_INFO.remaining_frames.load(Ordering::SeqCst);
+    let Some(next) = stocks_after_death(stocks.load(Ordering::SeqCst), remaining) else {
+        return;
+    };
+    // Sampling is paused until the respawn. If the clock runs out first, the lost
+    // stock's percent would stay in the feed and decide a game tied on stocks.
+    if next > 0 {
+        GAME_INFO.players[entry].damage.store(0.0, Ordering::SeqCst);
+    }
     stocks.store(next, Ordering::SeqCst);
-    if prev > 0 && next == 0 {
+    if next == 0 && overrides::emulator_mode() {
         EMU_STOCK_ELIMINATED.store(true, Ordering::SeqCst);
         // Stop Main sampling and Manager/clock probes before Aegis teardown,
         // not after the deferred results poll (too late for the unload walk).
@@ -1176,16 +1250,21 @@ unsafe fn update_match_state(state: &mut MatchTickState, on_game_thread: bool) {
     let awaiting_stock_seed = (0..GAME_INFO.players.len()).any(|i| {
         GAME_INFO.players[i].is_in_game.load(Ordering::SeqCst) && NEED_STOCK_SEED[i].load(Ordering::SeqCst)
     });
+    let remaining_now = GAME_INFO.remaining_frames.load(Ordering::SeqCst);
+    // Each death lowers the stored count for the live feed. On console that
+    // count must not end the match here: training respawns from 0, and two
+    // fighters out of a four-player game look like a doubles win. The results
+    // screen or the clock ends it. The emulator has only the counted stocks.
+    let stocks_can_decide = !awaiting_stock_seed && overrides::emulator_mode();
     let game_over = state.saw_match
-        && (is_results || !awaiting_stock_seed)
+        && (is_results || stocks_can_decide || (!awaiting_stock_seed && remaining_now == 0))
         && is_game_over(is_results, is_match);
     // Clock at 0 or last stock ends stat sampling. Sudden death is discarded.
     // Screen position is not part of this and keeps updating on Main.
-    let remaining_now = GAME_INFO.remaining_frames.load(Ordering::SeqCst);
     // REMAINING_NO_CLOCK is not 0. Do not treat Entry/seed frames as time-up.
     let time_up = is_match && !awaiting_stock_seed && remaining_now == 0;
     let match_finished =
-        is_results || time_up || (!awaiting_stock_seed && stock_match_decided());
+        is_results || time_up || (stocks_can_decide && stock_match_decided());
     // gstack-shortcut(dec-6ea7e982-17b2-4d92-824f-8fa6f2edd87d): 6/10, upgrade when Spirits, Classic, and World of Light menu ids are known
     let entry_count = if mgr.is_null() {
         0
@@ -1258,7 +1337,11 @@ unsafe fn update_match_state(state: &mut MatchTickState, on_game_thread: bool) {
     }
 
     if !is_match {
-        GAME_INFO.remaining_frames.store(REMAINING_NO_CLOCK, Ordering::SeqCst);
+        // The results screen keeps the last match clock until the next refresh,
+        // which a pending stock read holds back.
+        if !is_results {
+            GAME_INFO.remaining_frames.store(REMAINING_NO_CLOCK, Ordering::SeqCst);
+        }
         GAME_INFO.is_match.store(false, Ordering::SeqCst);
         // The final stock read runs seconds after the last death and skips
         // anyone not marked in game. Results mode can start before it.
@@ -1411,6 +1494,26 @@ fn fighter_information_ptr_ok(addr: usize) -> bool {
     addr >= 0x1_0000 && addr & 7 == 0 && addr >> 48 == 0
 }
 
+/// Team in a team battle, -1 otherwise. `TeamModule::team_no` is the collision
+/// team, which is one per player when team attack is on. This is the value the
+/// game's own `FighterUtil::get_team_color` reads, from the same block as the
+/// stock count (`+0xd8`).
+unsafe fn team_index(info: *mut app::FighterInformation) -> i32 {
+    if !is_team_battle() {
+        return -1;
+    }
+    let block = *((info as usize + 8) as *const usize);
+    if !fighter_information_ptr_ok(block) {
+        return -1;
+    }
+    let team = *((block + 0x84) as *const u32);
+    if team < 8 {
+        team as i32
+    } else {
+        -1
+    }
+}
+
 pub unsafe fn set_player_information(module_accessor: &mut app::BattleObjectModuleAccessor) {
     let entry_id = WorkModule::get_int(module_accessor, *FIGHTER_INSTANCE_WORK_ID_INT_ENTRY_ID) as i32;
     if entry_id < 0 {
@@ -1434,7 +1537,7 @@ pub unsafe fn set_player_information(module_accessor: &mut app::BattleObjectModu
     let sd_count = FighterInformation::suicide_count(fighter_information, 0) as u32;
     let is_cpu = FighterInformation::is_operation_cpu(fighter_information);
     let skin = (WorkModule::get_int(module_accessor, *FIGHTER_INSTANCE_WORK_ID_INT_COLOR)) as u32; //returns costume slot 0-indexed
-    let team = TeamModule::team_no(module_accessor) as i32;
+    let team = team_index(fighter_information);
 
     if FighterManager::entry_count(mgr) > 0 {
         GAME_INFO.players[player_num].hero_menu_selected.store(false, Ordering::SeqCst);
